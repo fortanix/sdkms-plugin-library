@@ -65,6 +65,13 @@
   "key_spec": "Aliyun_AES_256"
 }
 
+--rotate
+{
+  "operation": "rotate",
+  "secret_id": "f23e9a85-xxxx-xxxx-xxxx-1bb2cc38a339",
+  "key_name": "cmk-aes-1"
+}
+
 --]]
 
 local content_type = 'application/x-www-form-urlencoded'
@@ -635,6 +642,166 @@ function generate_key_material(key_spec, key_name)
     return master_key, nil
 end
 
+-- Create an alias for a CMK
+function alibaba_create_alias(secret_id, alias_name, key_id)
+    local params = { AliasName = alias_name, KeyId = key_id }
+    local response, err = alibaba_request(secret_id, "CreateAlias", params)
+    return response, err
+end
+
+-- Update an alias to point to another CMK
+function alibaba_update_alias(secret_id, alias_name, key_id)
+    local params = { AliasName = alias_name, KeyId = key_id }
+    local response, err = alibaba_request(secret_id, "UpdateAlias", params)
+    return response, err
+end
+
+-- Set alias (creates it if it does not exist)
+function alibaba_set_alias(secret_id, alias_name, key_id)
+    local resp, err = alibaba_update_alias(secret_id, alias_name, key_id)
+    if resp ~= nil then
+        return resp, nil, "updated"
+    end
+    if type(err) == "table" and err.Code == "Forbidden.AliasNotFound" then
+        resp, err = alibaba_create_alias(secret_id, alias_name, key_id)
+        if resp ~= nil then
+            return resp, nil, "created"
+        end
+    end
+    return nil, err, nil
+end
+
+-- Tag a CMK
+function alibaba_tag_key(secret_id, key_id, tags)
+    local tag_list = {}
+    for k, v in pairs(tags) do
+        table.insert(tag_list, { TagKey = k, TagValue = v })
+    end
+    local response, err = alibaba_request(secret_id, "TagResource", { KeyId = key_id, Tags = json.encode(tag_list) })
+    return response, err
+end
+
+-- Generate alias name from DSM key name
+function rotate_alias_for(key_name)
+    return "alias/dsm/" .. string.gsub(key_name, "[^%w:/_%-]", "-")
+end
+
+-- Clean up new keys if rotation fails
+function rotate_rollback(secret_id, new_key, new_alibaba_key_id)
+    local notes = {}
+    if new_key ~= nil then
+        local ok = pcall(function() new_key:delete() end)
+        table.insert(notes, ok and "new DSM key deleted" or ("FAILED to delete new DSM key " .. tostring(new_key.kid)))
+    end
+    if new_alibaba_key_id ~= nil then
+        local resp = alibaba_schedule_key_deletion(secret_id, new_alibaba_key_id, 7)
+        table.insert(notes, resp and ("Alibaba key " .. new_alibaba_key_id .. " scheduled for deletion in 7 days")
+                                  or ("FAILED to schedule deletion of Alibaba key " .. new_alibaba_key_id))
+    end
+    return notes
+end
+
+-- Rotate a CMK (previous CMK stays enabled)
+function rotate_key(input)
+    -- Get current key from DSM
+    local old_key = Sobject { name = input.key_name }
+    if old_key == nil then
+        return { result = nil, error = "DSM key '" .. input.key_name .. "' not found", message = "Rotate failed" }
+    end
+    if old_key.custom_metadata == nil or old_key.custom_metadata.ALIBABA_KEY_ID == nil then
+        return { result = nil, error = "The key " .. input.key_name .. " is not a valid Alibaba Cloud BYOK key", message = "Rotate failed" }
+    end
+    local old_meta = {}
+    for k, v in pairs(old_key.custom_metadata) do old_meta[k] = v end
+    local old_alibaba_key_id = old_meta.ALIBABA_KEY_ID
+    local alias_name = old_meta.ALIBABA_ALIAS or rotate_alias_for(input.key_name)
+
+    -- Use DKMSInstanceId of the current CMK if not provided
+    local dkms_instance_id = input.dkms_instance_id
+    if dkms_instance_id == nil then
+        local described = alibaba_describe_key(input.secret_id, old_alibaba_key_id)
+        if described ~= nil and described.KeyMetadata ~= nil and
+           described.KeyMetadata.DKMSInstanceId ~= nil and described.KeyMetadata.DKMSInstanceId ~= "" then
+            dkms_instance_id = described.KeyMetadata.DKMSInstanceId
+        end
+    end
+
+    -- Generate new key material in DSM
+    local temp_name = input.key_name .. "-rotating-" .. Blob.random { bits = 32 }:hex()
+    local new_key, err = generate_key_material("Aliyun_AES_256", temp_name)
+    if new_key == nil then
+        return { result = nil, error = err, message = "Failed to generate new key material in DSM" }
+    end
+
+    -- Create new CMK in Alibaba Cloud
+    local description = input.description or
+        (input.key_name .. " - rotated from " .. old_alibaba_key_id .. " via Fortanix DSM")
+    local alibaba_key, err = alibaba_create_key(input.secret_id, input.key_name, "Aliyun_AES_256", description, dkms_instance_id)
+    if alibaba_key == nil then
+        rotate_rollback(input.secret_id, new_key, nil)
+        return { result = nil, error = err, message = "Failed to create new CMK in Alibaba Cloud" }
+    end
+    local new_alibaba_key_id = alibaba_key.KeyMetadata.KeyId
+
+    -- Get import parameters
+    local import_params, err = alibaba_get_import_params(input.secret_id, new_alibaba_key_id)
+    if import_params == nil then
+        rotate_rollback(input.secret_id, new_key, new_alibaba_key_id)
+        return { result = nil, error = err, message = "Failed to get import parameters" }
+    end
+    -- Wrap key material
+    local ok, wrapped_key = pcall(wrap_key_for_import, new_key, import_params)
+    if not ok then
+        rotate_rollback(input.secret_id, new_key, new_alibaba_key_id)
+        return { result = nil, error = wrapped_key, message = "Failed to wrap key material in DSM" }
+    end
+    -- Import key material
+    local import_result, err = alibaba_import_key_material(input.secret_id, new_alibaba_key_id, wrapped_key,
+                                                           import_params.ImportToken, input.expire_unix)
+    if import_result == nil then
+        rotate_rollback(input.secret_id, new_key, new_alibaba_key_id)
+        return { result = nil, error = err, message = "Failed to import key material" }
+    end
+
+    -- Tag new CMK with DSM key details
+    alibaba_tag_key(input.secret_id, new_alibaba_key_id, { dsm_key_name = input.key_name, dsm_kid = new_key.kid })
+
+    -- Rename DSM keys and update metadata
+    local replaced_name = input.key_name .. "-replaced-by-" .. new_key.kid
+    old_meta.ALIBABA_ALIAS = nil
+    old_meta.ALIBABA_REPLACED_BY_KEY_ID = new_alibaba_key_id
+    local updated, err = old_key:update { name = replaced_name, custom_metadata = old_meta }
+    if updated == nil then
+        rotate_rollback(input.secret_id, new_key, new_alibaba_key_id)
+        return { result = nil, error = err, message = "Failed to rename current DSM key" }
+    end
+    local updated, err = new_key:update {
+        name = input.key_name,
+        custom_metadata = {
+            ALIBABA_KEY_ID = new_alibaba_key_id,
+            ALIBABA_ALIAS = alias_name,
+            ALIBABA_CREATED = alibaba_key.KeyMetadata.CreationDate,
+            ALIBABA_PREVIOUS_KEY_ID = old_alibaba_key_id
+        }
+    }
+    if updated == nil then
+        old_key:update { name = input.key_name, custom_metadata = old_key.custom_metadata }
+        rotate_rollback(input.secret_id, new_key, new_alibaba_key_id)
+        return { result = nil, error = err, message = "Failed to rename new DSM key" }
+    end
+
+    -- Point alias to the new CMK
+    local resp, err = alibaba_set_alias(input.secret_id, alias_name, new_alibaba_key_id)
+    if resp == nil then
+        new_key:update { name = temp_name }
+        old_key:update { name = input.key_name, custom_metadata = old_key.custom_metadata }
+        rotate_rollback(input.secret_id, new_key, new_alibaba_key_id)
+        return { result = nil, error = err, message = "Failed to point alias " .. alias_name .. " at the new key" }
+    end
+
+    return Sobject { name = input.key_name }
+end
+
 -- Main operations handler
 function check(input)
     if input.operation == nil then
@@ -706,6 +873,14 @@ function check(input)
             return nil, "key_name is required for delete_key_material operation"
         end
              
+    elseif input.operation == "rotate" then
+        if input.secret_id == nil then
+            return nil, "secret_id is required for rotate operation"
+        end
+        if input.key_name == nil then
+            return nil, "key_name is required for rotate operation"
+        end
+
     else
         return nil, "Unsupported operation: " .. input.operation
     end    
@@ -859,6 +1034,9 @@ function run(input)
         end
         return resp
         
+    elseif input.operation == "rotate" then
+        return rotate_key(input)
+
     else
         return { result = nil, error = "Unsupported operation: " .. (input.operation or "none") }
     end
