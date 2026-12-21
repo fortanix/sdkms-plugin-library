@@ -19,6 +19,9 @@ The Alibaba Cloud KMS BYOK plugin allows you to leverage Fortanix Data Security 
   - `kms:ScheduleKeyDeletion`
   - `kms:CancelKeyDeletion`
   - `kms:DeleteKeyMaterial`
+  - `kms:CreateAlias`
+  - `kms:UpdateAlias`
+  - `kms:TagResource`
 
 ## Use Cases
 
@@ -296,6 +299,57 @@ Use option 'Create Key' in Alibaba Cloud KMS with below parameters to create the
     ]
   },
   "obj_type": "AES", 
+  "key_size": 256,
+  "creator": {
+    "plugin": "0e73ea35-xxxx-xxxx-xxxx-9e698219a2c1"
+  },
+  "key_creation_method": {
+    "method": "Generate"
+  }
+}
+```
+
+### Rotate
+
+Generates a new AES-256 key in DSM, imports it into a new CMK in Alibaba Cloud KMS, and points the key's alias at the new CMK. Alibaba Cloud KMS does not support key versions for CMKs with external key material, so each rotation creates a new CMK.
+
+The alias is `alias/dsm/<key_name>`, created on the first rotation. Applications should use the alias to pick up the new CMK after each rotation. The previous CMK stays enabled so that existing data can still be decrypted, and the previous DSM key is renamed to `<key_name>-replaced-by-<new kid>`.
+
+**Parameters:**
+- `secret_id` (required): Secret ID returned from the configure operation
+- `key_name` (required): Name of the DSM key
+- `description` (optional): Description for the new CMK in Alibaba Cloud
+- `dkms_instance_id` (optional): Dedicated KMS instance ID, defaults to the instance of the current CMK
+
+**Input JSON Object:**
+```json
+{
+  "operation": "rotate",
+  "secret_id": "b8a4d293-xxxx-xxxx-xxxx-def012345678",
+  "key_name": "my-byok-key"
+}
+```
+
+**Output JSON Object:**
+```json
+{
+  "kid": "a1b2c3d4-xxxx-xxxx-xxxx-1234567890ab",
+  "name": "my-byok-key",
+  "custom_metadata": {
+    "ALIBABA_KEY_ID": "key-php69dd......32d9i",
+    "ALIBABA_PREVIOUS_KEY_ID": "key-php68cc......21c8h",
+    "ALIBABA_ALIAS": "alias/dsm/my-byok-key",
+    "ALIBABA_CREATED": "2026-12-07T12:04:47Z"
+  },
+  "effective_key_policy": {
+    "key_ops": [
+      "ENCRYPT",
+      "DECRYPT",
+      "EXPORT",
+      "APPMANAGEABLE"
+    ]
+  },
+  "obj_type": "AES",
   "key_size": 256,
   "creator": {
     "plugin": "0e73ea35-xxxx-xxxx-xxxx-9e698219a2c1"
